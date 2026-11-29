@@ -184,6 +184,21 @@ class SitePackage(db.Model):
     updated_at   = db.Column(db.DateTime, nullable=False, default=_utc_now, onupdate=_utc_now)
 
 
+class QuotePayload(db.Model):
+    """
+    The full itinerary behind one quote PDF (days, hotels, extras ...), keyed by client name + quote number,
+    the same pair the Google Sheet row uses. The sheet only holds a summary, so this is what lets the
+    Accounts > Client payments > Edit button rebuild the PDF after a change. Created by db.create_all().
+    """
+    __tablename__ = "quote_payloads"
+    id         = db.Column(db.Integer, primary_key=True)
+    client     = db.Column(db.String(150), nullable=False, index=True)
+    quote_no   = db.Column(db.String(40), nullable=False, index=True)
+    payload    = db.Column(db.Text, nullable=False, default="{}")     # JSON
+    updated_at = db.Column(db.DateTime, nullable=False, default=_utc_now, onupdate=_utc_now)
+    __table_args__ = (db.UniqueConstraint("client", "quote_no", name="uq_quote_payload_client_quote"),)
+
+
 class WhatsappLead(db.Model):
     """One row per customer phone number that has messaged the business WhatsApp."""
     __tablename__ = "whatsapp_leads"
