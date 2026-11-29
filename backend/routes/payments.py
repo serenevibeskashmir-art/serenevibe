@@ -8,15 +8,24 @@
     POST /api/admin/payments/import/parse  -> JSON {pages: [text of each PDF page], created}  (the browser reads the PDF, so size does not matter)
                                               or multipart "file" (a small PDF); returns the fields read from it
     POST /api/admin/payments/import        -> body {name, quote_no, cost, travel_date, ...}; adds / updates that quote's row in the sheet
+    GET  /api/admin/payments/quote         -> ?name=&quote_no=; the editable fields of a quote (date, hotels, adults, start / end ...)
+    POST /api/admin/payments/quote         -> body {name, quote_no, <edited fields>}; overwrites that quote's row in the sheet and
+                                              saves the edited itinerary
+    POST /api/admin/payments/quote/pdf     -> body {name, quote_no}; rebuilds the PDF from the saved itinerary (same quote number)
 
-The sheet stays the single source of truth: nothing is stored in the database.
+The sheet stays the source of truth for money. The only thing kept in the database is each quote's itinerary
+(QuotePayload), which is what the PDF is rebuilt from after an edit.
 """
+import os
 import re
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, send_file
 
 from backend.auth import main_admin_required
+from backend.services import quote_edit
+from backend.services.pdf_archive import archive_pdf
 from backend.services.pdf_import import parse_pages, parse_quote_pdf
+from backend.services.pdf_service import generate_pdf
 from backend.services.sheet_log import call_script, send_row
 
 payments_bp = Blueprint("payments", __name__)
@@ -151,3 +160,79 @@ def import_row():
     if not ok:
         return jsonify({"error": detail}), 502
     return jsonify({"ok": True, "detail": detail})
+
+
+# ── Edit a quote: change date / hotels / adults / start / end ... , overwrite the sheet row, download the new PDF ──
+def _key_from(body):
+    return str(body.get("name") or "").strip(), str(body.get("quote_no") or "").strip()
+
+
+@payments_bp.get("/admin/payments/quote")
+@main_admin_required
+def quote_get():
+    name, quote_no = _key_from(request.args)
+    if not name or not quote_no:
+        return jsonify({"error": "Quote not specified."}), 400
+    payload = quote_edit.load_payload(name, quote_no)
+    if payload is None:
+        # Generated before itineraries were saved: only the sheet row is known.
+        return jsonify({"has_itinerary": False})
+    return jsonify({"has_itinerary": True, "form": quote_edit.form_values(payload), "stays": quote_edit.stays(payload)})
+
+
+@payments_bp.post("/admin/payments/quote")
+@main_admin_required
+def quote_save():
+    body = request.get_json(silent=True) or {}
+    name, quote_no = _key_from(body)
+    if not name or not quote_no:
+        return jsonify({"error": "Quote not specified."}), 400
+    payload = quote_edit.load_payload(name, quote_no)
+    legacy = payload is None
+    try:
+        if legacy:
+            payload = quote_edit.build_legacy_payload(name, body)
+        payload = quote_edit.apply_edits(payload, body)
+    except (ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    extra = quote_edit.sheet_extras(payload)
+    original = str(body.get("generated_at") or "").strip()[:40]
+    if original:
+        extra["generated_at"] = original                 # keep the day the quote was first made
+    ok, detail = send_row(name, quote_no, payload["custom_cost"], payload["start_date"], extra)
+    if not ok:
+        return jsonify({"error": f"The sheet was not updated: {detail}"}), 502
+    saved = quote_edit.save_payload(name, quote_no, payload)
+    return jsonify({
+        "ok": True, "itinerary_saved": saved, "was_legacy": legacy,
+        "row": {"cost": payload["custom_cost"], "travel_date": payload["start_date"], "email": payload["client_email"]},
+        "form": quote_edit.form_values(payload), "stays": quote_edit.stays(payload),
+    })
+
+
+@payments_bp.post("/admin/payments/quote/pdf")
+@main_admin_required
+def quote_pdf():
+    """Build the PDF in this same request (a later request may hit another server that has no file), with the quote's original number."""
+    body = request.get_json(silent=True) or {}
+    name, quote_no = _key_from(body)
+    if not name or not quote_no:
+        return jsonify({"error": "Quote not specified."}), 400
+    payload = quote_edit.load_payload(name, quote_no)
+    if payload is None:
+        return jsonify({"error": "This quote's itinerary was not saved yet. Press Save changes first."}), 404
+    payload = {**payload, "quote_ref": quote_no}
+    output_dir = os.environ.get("OUTPUT_DIR", "/tmp/output")
+    os.makedirs(output_dir, exist_ok=True)
+    try:
+        generate_pdf(payload)
+    except Exception as exc:
+        print(f"PDF rebuild failed: {exc}")
+        return jsonify({"error": f"Could not build the PDF: {exc}"}), 500
+    safe = str(name).replace(" ", "_")
+    path = os.path.join(output_dir, f"Kashmir_Tour_{safe}.pdf")
+    if not os.path.exists(path):
+        return jsonify({"error": "PDF was built but could not be found on the server."}), 500
+    archive_pdf(path, name, quote_no, payload.get("days"), payload.get("custom_cost"))
+    return send_file(path, mimetype="application/pdf", as_attachment=True, download_name=f"Kashmir_Tour_{safe}.pdf")
