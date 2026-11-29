@@ -5,6 +5,10 @@
     POST /api/admin/payments/confirm       -> body {name, quote_no, confirmed}; paints that quote's row green (or clears it) in the sheet; records the 25% booking amount if nothing is paid yet
     POST /api/admin/payments/complete      -> body {name, quote_no, completed}; writes today's date in the sheet's "Completed On" column and records the booking as paid in full (or clears the date)
     POST /api/admin/payments/lead          -> body {name, quote_no, lead_status, follow_up_date}; hot / warm / cold / dead + follow-up date, written to the sheet
+    GET  /api/admin/payments/leads         -> {"rows": [...]}  the sheet's "Leads" tab
+    POST /api/admin/payments/leads         -> body {name, phone, notes, lead_status, follow_up_date}: add a lead WITHOUT a PDF (or {id, ...} to change one)
+    POST /api/admin/payments/leads/delete  -> body {id}
+    POST /api/admin/payments/leads/sync    -> body {items: [{name, quote_no, lead_status, follow_up_date}]}; copies existing quotes into the Leads tab
     POST /api/admin/payments/import/parse  -> JSON {pages: [text of each PDF page], created}  (the browser reads the PDF, so size does not matter)
                                               or multipart "file" (a small PDF); returns the fields read from it
     POST /api/admin/payments/import        -> body {name, quote_no, cost, travel_date, ...}; adds / updates that quote's row in the sheet
@@ -18,6 +22,7 @@ The sheet stays the source of truth for money. The only thing kept in the databa
 """
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 from flask import Blueprint, jsonify, request, send_file
 
@@ -31,6 +36,21 @@ from backend.services.sheet_log import call_script, send_row
 payments_bp = Blueprint("payments", __name__)
 
 MAX_PDF_BYTES = 4 * 1024 * 1024          # the host rejects request bodies over ~4.5 MB
+
+LEAD_STATUSES = ("hot", "warm", "cold", "dead")
+DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _call_and_mirror(action, payload, mirror_payload):
+    """Run the normal sheet action and, at the same time, copy the lead details into the sheet's "Leads" tab.
+    Returns (data, error, leads_warning). A problem with the Leads tab never fails the main save; it is
+    returned as a warning so the admin panel can tell you."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        main = pool.submit(call_script, action, payload)
+        mirror = pool.submit(call_script, "lead_upsert", mirror_payload)
+        data, error = main.result()
+        _, mirror_error = mirror.result()
+    return data, error, mirror_error
 
 
 @payments_bp.get("/admin/payments")
@@ -84,11 +104,17 @@ def complete_quote():
     quote_no = str(body.get("quote_no") or "").strip()
     if not name or not quote_no:
         return jsonify({"error": "Quote not specified."}), 400
-    data, error = call_script("complete", {"name": name, "quote_no": quote_no, "completed": bool(body.get("completed"))})
+    done = bool(body.get("completed"))
+    if done:      # a finished booking needs no call-back: clear the date in the Leads tab as well
+        data, error, warn = _call_and_mirror("complete", {"name": name, "quote_no": quote_no, "completed": True},
+                                             {"name": name, "quote_no": quote_no, "follow_up_date": ""})
+    else:
+        data, error = call_script("complete", {"name": name, "quote_no": quote_no, "completed": False})
+        warn = None
     if error:
         return jsonify({"error": error}), 502
     return jsonify({"ok": True, "completed": bool(data.get("completed")), "completed_on": data.get("completed_on") or "",
-                    "row": data.get("row")})
+                    "row": data.get("row"), "leads_sheet_warning": warn})
 
 
 @payments_bp.post("/admin/payments/lead")
@@ -105,10 +131,93 @@ def quote_lead():
         return jsonify({"error": "Lead status must be hot, warm, cold or dead."}), 400
     if day and not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
         return jsonify({"error": "Follow-up date must look like 2026-11-30."}), 400
-    data, error = call_script("quote_lead", {"name": name, "quote_no": quote_no, "lead_status": status, "follow_up_date": day})
+    data, error, warn = _call_and_mirror(
+        "quote_lead", {"name": name, "quote_no": quote_no, "lead_status": status, "follow_up_date": day},
+        {"name": name, "quote_no": quote_no, "lead_status": status, "follow_up_date": day})
     if error:
         return jsonify({"error": error}), 502
-    return jsonify({"ok": True, "lead_status": data.get("lead_status") or "", "follow_up_date": data.get("follow_up_date") or ""})
+    return jsonify({"ok": True, "lead_status": data.get("lead_status") or "", "follow_up_date": data.get("follow_up_date") or "",
+                    "leads_sheet_warning": warn})
+
+
+# ---- "Leads" tab: leads that have no PDF yet, plus a copy of every hot / warm / cold / dead quote ----
+
+@payments_bp.get("/admin/payments/leads")
+@main_admin_required
+def list_leads():
+    data, error = call_script("lead_list")
+    if error:
+        return jsonify({"error": error}), 502
+    return jsonify({"rows": data.get("rows", [])})
+
+
+@payments_bp.post("/admin/payments/leads")
+@main_admin_required
+def save_lead_no_pdf():
+    """Add a lead without a PDF (no id) or change one already in the Leads tab (id)."""
+    body = request.get_json(silent=True) or {}
+    lead_id = str(body.get("id") or "").strip()
+    name = str(body.get("name") or "").strip()
+    status = str(body.get("lead_status") or "").strip().lower()
+    day = str(body.get("follow_up_date") or "").strip()
+    if not lead_id and not name:
+        return jsonify({"error": "Enter the lead's name."}), 400
+    if status not in ("",) + LEAD_STATUSES:
+        return jsonify({"error": "Lead status must be hot, warm, cold or dead."}), 400
+    if day and not DAY_RE.match(day):
+        return jsonify({"error": "Follow-up date must look like 2026-11-30."}), 400
+    if lead_id:
+        payload = {"id": lead_id}
+        for k in ("lead_status", "follow_up_date", "notes", "phone"):
+            if k in body:
+                payload[k] = str(body.get(k) or "").strip()
+        data, error = call_script("lead_update", payload)
+    else:
+        data, error = call_script("lead_add", {
+            "name": name[:120], "phone": str(body.get("phone") or "").strip()[:30],
+            "notes": str(body.get("notes") or "").strip()[:500],
+            "lead_status": status or "hot", "follow_up_date": day})
+    if error:
+        return jsonify({"error": error}), 502
+    return jsonify({"ok": True, "row": data.get("row"), "updated": bool(data.get("updated"))})
+
+
+@payments_bp.post("/admin/payments/leads/delete")
+@main_admin_required
+def delete_lead():
+    lead_id = str((request.get_json(silent=True) or {}).get("id") or "").strip()
+    if not lead_id:
+        return jsonify({"error": "Lead not specified."}), 400
+    _, error = call_script("lead_delete", {"id": lead_id})
+    if error:
+        return jsonify({"error": error}), 502
+    return jsonify({"ok": True})
+
+
+@payments_bp.post("/admin/payments/leads/sync")
+@main_admin_required
+def sync_leads():
+    """Copy quotes that already have hot / warm / cold / dead (or a follow-up date) into the Leads tab.
+    The admin panel sends them a few at a time, so each request stays well inside the host's time limit."""
+    items = (request.get_json(silent=True) or {}).get("items")
+    if not isinstance(items, list):
+        return jsonify({"error": "Nothing to sync."}), 400
+    clean = []
+    for it in items[:15]:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("name") or "").strip()
+        status = str(it.get("lead_status") or "").strip().lower()
+        day = str(it.get("follow_up_date") or "").strip()
+        if not name or status not in ("",) + LEAD_STATUSES or (day and not DAY_RE.match(day)):
+            continue
+        clean.append({"name": name, "quote_no": str(it.get("quote_no") or "").strip(),
+                      "lead_status": status, "follow_up_date": day})
+    data, error = call_script("lead_bulk", {"items": clean})
+    if error:
+        return jsonify({"error": error}), 502
+    return jsonify({"ok": True, "added": data.get("added", 0), "updated": data.get("updated", 0),
+                    "skipped": data.get("skipped", 0), "errors": data.get("errors", [])})
 
 
 @payments_bp.post("/admin/payments/import/parse")
