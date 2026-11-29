@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiFetch } from '../api';
 import ImportPdfs from './ImportPdfs';
 import QuoteEditor from './QuoteEditor';
+import LeadsNoPdf from './LeadsNoPdf';
 
 /* Payments: the quotes logged in your Google Sheet, with the amount each client has paid.
    Enter an amount here and it is written straight into the sheet (Booking Amount + Payment Status). */
@@ -116,6 +117,7 @@ export default function Payments({ onUnauthorized }) {
       if (res.status === 401) { onUnauthorized && onUnauthorized(); return; }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not update the sheet.');
+      if (data.leads_sheet_warning) setError(`Saved, but the Leads sheet was not updated: ${data.leads_sheet_warning}`);
     } catch (e) { setError(e.message); load(); }
   };
 
@@ -157,6 +159,8 @@ export default function Payments({ onUnauthorized }) {
     <section style={S.page}>
       <div style={S.wrap}>
         <p style={S.text}>Every quote you generate is logged in your Google Sheet. Enter what a client has paid and the sheet is updated for you.</p>
+
+        <LeadsNoPdf quotes={rows} onUnauthorized={onUnauthorized} />
 
         <button type="button" style={{ ...S.ghost, width: '100%', marginBottom: 8 }} onClick={() => setImporting((v) => !v)}>
           {importing ? 'Close PDF import' : 'Import old itinerary PDFs'}
