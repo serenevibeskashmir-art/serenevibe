@@ -1,3 +1,4 @@
+import contextvars
 import io
 import re
 import os
@@ -4689,8 +4690,15 @@ def _route_text(timeline, start=DEFAULT_POINT, end=DEFAULT_POINT) -> str:
     return "  \u2192  ".join(out)
 
 
+_QUOTE_REF_OVERRIDE = contextvars.ContextVar("quote_ref_override", default=None)
+
+
 def _quote_ref(client_name) -> str:
-    """Short quote number, e.g. SVK-251015-SG (date + client initials) - printed on the cover."""
+    """Short quote number, e.g. SVK-251015-SG (date + client initials) - printed on the cover.
+    When an existing quote is rebuilt after an edit, generate_pdf() pins its ORIGINAL number here."""
+    pinned = _QUOTE_REF_OVERRIDE.get()
+    if pinned:
+        return pinned
     initials = "".join(w[0] for w in re.findall(r"[A-Za-z]+", str(client_name or ""))[:3]).upper() or "GU"
     return f"SVK-{datetime.datetime.now(IST).strftime('%y%m%d')}-{initials}"
 
@@ -6852,6 +6860,17 @@ class HelpStrip(Flowable):
 
 
 def generate_pdf(itinerary_data: dict) -> str:
+    """Build the PDF. If itinerary_data carries a "quote_ref" (an existing quote being rebuilt after an edit),
+    that number is printed instead of a fresh one, so the quote keeps the same number everywhere."""
+    pinned = str((itinerary_data or {}).get("quote_ref") or "").strip()[:40]
+    token = _QUOTE_REF_OVERRIDE.set(pinned or None)
+    try:
+        return _generate_pdf_impl(itinerary_data)
+    finally:
+        _QUOTE_REF_OVERRIDE.reset(token)
+
+
+def _generate_pdf_impl(itinerary_data: dict) -> str:
     import os as _os; _out = _os.environ.get("OUTPUT_DIR", "/tmp/output"); Path(_out).mkdir(exist_ok=True)
     client_name = str(itinerary_data.get("client_name", "Client"))
     filename  = f"Kashmir_Tour_{client_name.replace(' ', '_')}.pdf"
