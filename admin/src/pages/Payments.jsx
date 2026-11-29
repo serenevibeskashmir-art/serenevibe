@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiFetch } from '../api';
 import ImportPdfs from './ImportPdfs';
+import QuoteEditor from './QuoteEditor';
 
 /* Payments: the quotes logged in your Google Sheet, with the amount each client has paid.
    Enter an amount here and it is written straight into the sheet (Booking Amount + Payment Status). */
@@ -16,25 +17,18 @@ const inr = (n) => '₹' + Math.round(n || 0).toLocaleString('en-IN');
 const key = (r) => `${r.name}||${r.quote_no}`;
 const MON = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
 
-/* "2027-01-25" or "25 Jan 2027" -> day number (null when the quote says "Flexible" or has no date) */
-function travelDay(s) {
+/* "29 Nov 2026 18:20" (or "2026-11-29 18:20") -> minutes since 1970, or 0 when unreadable */
+function madeAt(s) {
   const t = String(s || '').trim();
-  let m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (m) return Math.floor(Date.UTC(+m[1], +m[2] - 1, +m[3]) / 864e5);
-  m = t.match(/(\d{1,2})\s+([A-Za-z]{3})[A-Za-z]*\.?,?\s+(\d{4})/);
-  if (m && MON[m[2].toLowerCase()] !== undefined) return Math.floor(Date.UTC(+m[3], MON[m[2].toLowerCase()], +m[1]) / 864e5);
-  return null;
+  let m = t.match(/(\d{1,2})\s+([A-Za-z]{3})[A-Za-z]*\.?,?\s+(\d{4})(?:\D+(\d{1,2}):(\d{2}))?/);
+  if (m && MON[m[2].toLowerCase()] !== undefined) return Date.UTC(+m[3], MON[m[2].toLowerCase()], +m[1], +(m[4] || 0), +(m[5] || 0)) / 6e4;
+  m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:\D+(\d{1,2}):(\d{2}))?/);
+  if (m) return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0)) / 6e4;
+  return 0;
 }
 
-/* Nearest upcoming trip first; then quotes with no date; then trips already past (most recent first). */
-function byTravel(a, b) {
-  const now = new Date(), today = Math.floor(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / 864e5);
-  const rank = (d) => (d === null ? 1 : d >= today ? 0 : 2);
-  const da = travelDay(a.travel_date), db = travelDay(b.travel_date);
-  if (rank(da) !== rank(db)) return rank(da) - rank(db);
-  if (da === null) return 0;
-  return rank(da) === 0 ? da - db : db - da;
-}
+/* Newest quote first (the day and time it was generated). Quotes made in the same minute keep the sheet's order, newest row first. */
+const byNewest = (a, b) => madeAt(b.generated_at) - madeAt(a.generated_at);
 
 export default function Payments({ onUnauthorized }) {
   const [rows, setRows]     = useState(null);
@@ -48,6 +42,7 @@ export default function Payments({ onUnauthorized }) {
   const [confirming, setConfirming] = useState('');   // key of the row whose Confirm is being saved
   const [completing, setCompleting] = useState('');   // key of the row whose Mark complete is being saved
   const [importing, setImporting] = useState(false);   // the "import old PDFs" panel is open
+  const [editingQuote, setEditingQuote] = useState('');   // key of the row whose Edit quote form is open
 
   const load = useCallback(async () => {
     setError('');
@@ -61,6 +56,7 @@ export default function Payments({ onUnauthorized }) {
   }, [onUnauthorized]);
 
   useEffect(() => { load(); }, [load]);
+  useEffect(() => { setEditingQuote(''); }, [filter, q]);   // the edit form is always collapsed until you tap Edit quote
 
   const totals = useMemo(() => {
     const all = rows || [];
@@ -75,7 +71,7 @@ export default function Payments({ onUnauthorized }) {
     const s = q.trim().toLowerCase();
     return (rows || []).filter((r) =>
       (filter === 'All' || (filter === 'Completed' ? r.completed : filter === 'Follow-up due' ? isDue(r) : r.status === filter)) &&
-      (!s || [r.name, r.quote_no, r.email].some((v) => (v || '').toLowerCase().includes(s)))).sort(byTravel);
+      (!s || [r.name, r.quote_no, r.email].some((v) => (v || '').toLowerCase().includes(s)))).sort(byNewest);
   }, [rows, filter, q]);
 
   const toggleConfirm = async (r) => {
@@ -121,6 +117,17 @@ export default function Payments({ onUnauthorized }) {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not update the sheet.');
     } catch (e) { setError(e.message); load(); }
+  };
+
+  /* An edit was saved to the sheet: show the new cost / date / email and recompute the balance and status. */
+  const quoteSaved = (r, patch) => {
+    const k = key(r);
+    setRows((prev) => prev.map((x) => {
+      if (key(x) !== k) return x;
+      const cost = patch.cost, paid = x.booking_amount || 0;
+      return { ...x, ...patch, balance: cost - paid, status: paid > 0 ? (cost > 0 && paid >= cost ? 'Paid in full' : 'Token paid') : 'Pending' };
+    }));
+    setSaved(k);
   };
 
   const start = (r) => {
@@ -172,7 +179,7 @@ export default function Payments({ onUnauthorized }) {
         </div>
         <div style={S.tools}>
           <input style={S.input} type="search" placeholder="Search name or quote no" value={q} onChange={(e) => setQ(e.target.value)} />
-          <button type="button" style={S.ghost} onClick={load}>Refresh</button>
+          <button type="button" style={S.ghost} onClick={() => { setEditingQuote(''); load(); }}>Refresh</button>
         </div>
 
         {error && <div style={S.err} role="alert">{error}</div>}
@@ -210,6 +217,12 @@ export default function Payments({ onUnauthorized }) {
                     title={r.confirmed ? 'Row is green in the sheet. Tap to undo.' : 'Turn this row green and record the 25% booking amount'}>
                     {confirming === k ? 'Saving…' : r.confirmed ? '✓ Confirmed' : 'Confirm'}
                   </button>
+                  <button type="button" style={{ ...S.edit2, ...(editingQuote === k ? S.edit2On : {}) }}
+                    onClick={() => { setEditingQuote(editingQuote === k ? '' : k); setSaved(''); }}
+                    aria-expanded={editingQuote === k}
+                    title="Change date, hotels, adults, start / end point ... then download the new PDF">
+                    {editingQuote === k ? 'Edit quote ▴' : 'Edit quote ▾'}
+                  </button>
                   <button type="button" disabled={completing === k} onClick={() => toggleComplete(r)}
                     style={{ ...S.complete, ...(r.completed ? S.completeOn : {}) }}
                     title={r.completed ? 'Marked complete in the sheet. Tap to undo.' : 'Booking finished: paid in full, balance 0, date saved in the sheet'}>
@@ -218,6 +231,9 @@ export default function Payments({ onUnauthorized }) {
                 </div>
               )}
               {saved === k && !editing && <div style={S.ok}>Saved to the sheet.</div>}
+              {editingQuote === k && !editing && (
+                <QuoteEditor row={r} onClose={() => setEditingQuote('')} onSaved={(patch) => quoteSaved(r, patch)} onUnauthorized={onUnauthorized} />
+              )}
 
               {!editing && !r.completed && (
                 <div style={{ ...S.lead, ...(isDue(r) ? S.leadDue : {}) }}>
@@ -305,6 +321,8 @@ const S = {
   btns: { display: 'flex', gap: 8, flexWrap: 'wrap' },
   confirm: { flex: '0 0 auto', font: 'inherit', fontSize: 14, fontWeight: 700, borderRadius: 9, padding: '4px 14px', minHeight: 38, cursor: 'pointer', background: '#fff', border: '1px solid #2e9e66', color: '#1b7a4b' },
   confirmOn: { background: '#2e9e66', color: '#fff' },
+  edit2: { flex: '0 0 auto', font: 'inherit', fontSize: 14, fontWeight: 700, borderRadius: 9, padding: '4px 14px', minHeight: 38, cursor: 'pointer', background: '#fff', border: `1px solid ${GOLD}`, color: '#8a6a3f' },
+  edit2On: { background: GOLD, color: '#fff' },
   complete: { flex: '1 1 100%', font: 'inherit', fontSize: 14, fontWeight: 700, borderRadius: 9, padding: '4px 14px', minHeight: 38, cursor: 'pointer', background: '#fff', border: '1px solid #334e68', color: '#334e68' },
   completeOn: { background: '#2f5d9e', borderColor: '#2f5d9e', color: '#fff' },
   cardDone: { background: '#e3edf9', borderColor: '#7c9cc4', borderLeft: '6px solid #2f5d9e', fontWeight: 700 },
