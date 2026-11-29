@@ -7,6 +7,7 @@ from backend.auth import admin_required, current_admin_name
 from backend.services.pdf_service import (generate_pdf, _quote_ref, normalize_extras, _extras_list, _amount_int,
                                           UNION_CAB_PLACES, SNOW_CHAIN_PLACES, COUPLE_EXTRAS, _GONDOLA_LABELS, clean_text_list)
 from backend.services.pdf_archive import archive_pdf, get_archived_pdf, list_archive
+from backend.services.quote_edit import save_payload
 from backend.services.sheet_log import log_quote, send_row
 
 itinerary_bp = Blueprint("itinerary", __name__)
@@ -336,13 +337,18 @@ def generate_custom_itinerary():
         print(f"PDF Generation Failed: {pdf_error}")
         return jsonify({"error": f"Failed to build file structure: {pdf_error}"}), 500
 
+    quote_ref = _quote_ref(client_name)
+
     # Keep a permanent copy of this PDF in the 2nd database (no-op unless DATABASE_URL_2 is set; never blocks the PDF).
     archive_pdf(os.path.join(output_dir, f"Kashmir_Tour_{str(client_name).replace(' ', '_')}.pdf"),
-                client_name, _quote_ref(client_name), days, calculated_cost)
+                client_name, quote_ref, days, calculated_cost)
+
+    # Keep the full itinerary so the quote can be edited later (Accounts > Client payments > Edit). Never blocks the PDF.
+    save_payload(client_name, quote_ref, response_payload)
 
     # Record the quote in the Google Sheet (no-op unless GOOGLE_SHEET_WEBHOOK_URL is set; never blocks the PDF).
     _hotel_names = _hotel_labels(response_payload, selected_hotels if isinstance(selected_hotels, dict) else {})
-    log_quote(client_name, _quote_ref(client_name), calculated_cost, data.get("start_date", "Flexible"), {
+    log_quote(client_name, quote_ref, calculated_cost, data.get("start_date", "Flexible"), {
         "email": client_email, "days": days, "adults": adults, "kids": data.get("kids", 0),
         "budget_tier": budget_tier, "vehicle": vehicle, "meal_plan": meal_plan,
         "pickup": start_point, "drop": end_point, "hotels": _hotel_names,
