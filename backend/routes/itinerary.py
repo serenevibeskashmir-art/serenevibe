@@ -135,7 +135,11 @@ MEAL_PLANS = {
 
 def _included_extras(value):
     """Which normally-excluded extras are part of this package (admin switches)."""
-    return normalize_extras(value)
+    out = normalize_extras(value)
+    # "no_shikara": the shikara ride is included unless staff switch it off
+    if isinstance(value, list) and "no_shikara" in value and "no_shikara" not in out:
+        out.append("no_shikara")
+    return out
 
 
 def _meal_plan(value):
@@ -198,6 +202,8 @@ def _inclusion_labels(payload):
     names.update(dict(COUPLE_EXTRAS))
     out = []
     for k in _extras_list(payload):
+        if k == "no_shikara":
+            continue
         if k == "union_cab_other" and payload.get("cab_other_places"):
             out.append("Union cab - " + ", ".join(payload["cab_other_places"]))
         elif k == "snow_chain_other" and payload.get("snow_chain_other_places"):
