@@ -858,6 +858,7 @@ export default function QuotePreview({ quote, trip, step = "days", onStep = () =
   // Everything the package does NOT cover. Shown on the Inc/Exc step and sent to the Days AI writer.
   const excludedList = [
     ...(mealPlan !== "AP" ? ["Lunch"] : []),
+    ...(includedExtras.includes("no_shikara") ? ["Shikara ride"] : []),
     ...(includedExtras.includes("gondola_p1") ? [] : ["Gondola Phase 1"]),
     ...(includedExtras.includes("gondola_p2") ? [] : ["Gondola Phase 2"]),
     ...[["union_cab_pahalgam", "Pahalgam"], ["union_cab_gulmarg", "Gulmarg"], ["union_cab_sonamarg", "Sonamarg"]]
@@ -879,7 +880,7 @@ export default function QuotePreview({ quote, trip, step = "days", onStep = () =
       `${vehicleType || "Private cab"} for all transfers and sightseeing`,
       "Hotel / houseboat stays as per itinerary, or similar",
       mp ? `${mp.name}: ${mp.desc}` : "",
-      "1 hour complimentary shikara ride",
+      includedExtras.includes("no_shikara") ? "" : "1 hour complimentary shikara ride",
       "Toll, fuel, parking and driver allowance",
       ...(union.length ? ["Union cab: " + union.join(", ")] : []),
       ...(snow.length ? ["Snow chain vehicle: " + snow.join(", ")] : []),
@@ -1260,7 +1261,16 @@ export default function QuotePreview({ quote, trip, step = "days", onStep = () =
                     vehicle_type: vehicleType,
                     meal_plan: mealPlan,
                     return_pdf: true,
-                    timeline: timeline.map((d) => (isDepDay(d) || d.room_type ? d : { ...d, room_type: DEFAULT_ROOM_TYPE })),
+                    timeline: timeline.map((d) => {
+                      const day = isDepDay(d) || d.room_type ? d : { ...d, room_type: DEFAULT_ROOM_TYPE };
+                      // Day text that mentions a shikara says so when the ride is switched off.
+                      const note = " This is not included, you pay for it locally.";
+                      return { ...day, schedule: (day.schedule || []).map((s) => {
+                        const text = (s.description || "").replace(note, "");
+                        const off = includedExtras.includes("no_shikara") && /shikara/i.test(text);
+                        return { ...s, description: off ? text + note : text };
+                      }) };
+                    }),
                     hotelSelections,
                     hotel_details: Object.values(hotelSelections).reduce((acc, id) => {
                       const h = ALL_HOTELS_FLAT[id];
@@ -1527,6 +1537,8 @@ export default function QuotePreview({ quote, trip, step = "days", onStep = () =
                 </div>
               )}
             </div>
+            <button type="button" className={"sv-sw" + (includedExtras.includes("no_shikara") ? "" : " on")} role="switch" aria-checked={!includedExtras.includes("no_shikara")} onClick={() => toggleExtra("no_shikara")}>
+              <span>Shikara ride (1 hour)</span><i className="box" /></button>
             {[["gondola_p1", "Gondola Phase 1"], ["gondola_p2", "Gondola Phase 2"]].map(([k, lab]) => (
               <button key={k} type="button" className={"sv-sw" + (includedExtras.includes(k) ? " on" : "")} role="switch" aria-checked={includedExtras.includes(k)} onClick={() => toggleExtra(k)}>
                 <span>{lab}</span><i className="box" /></button>
