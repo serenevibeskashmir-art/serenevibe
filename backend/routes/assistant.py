@@ -617,6 +617,8 @@ def _describe_clean(title: str, desc: str, meal: str, extras: set, excluded: lis
     if note and not _PAID_SAID.search(desc):
         short = re.sub(r"\s*\(about[^)]*\)", "", note)    # no prices in the printed description
         desc = (desc.rstrip() + " " + short).strip()
+    if "no_shikara" in extras and "shikara" in (title + " " + desc).lower() and not _PAID_SAID.search(desc):
+        desc = desc.rstrip() + " This is not included, you pay for it locally."
     # staff extras switched off on the Inc/Exc step: a matching activity must say it is paid locally
     for item in (excluded or []):
         words = _item_words(item)
@@ -678,6 +680,7 @@ def _describe_user_prompt(body: dict) -> str:
     extras = _describe_extras(body)
     lines.append("PACKAGE COVERS (do not contradict this):")
     lines.append("- Lunch: " + ("included (meal plan AP)." if meal == "AP" else f"NOT included on meal plan {meal} (paid locally)."))
+    lines.append("- Shikara ride: " + ("NOT included (paid locally)." if "no_shikara" in extras else "included in the package."))
     lines.append("- Gondola Phase I: " + ("included in the package." if "gondola_p1" in extras else "NOT included (paid locally)."))
     lines.append("- Gondola Phase II: " + ("included in the package." if "gondola_p2" in extras else "NOT included (paid locally)."))
     # Union cab and snow chain vehicle per place, plus the staff's own extras (all set on the Inc/Exc step)
