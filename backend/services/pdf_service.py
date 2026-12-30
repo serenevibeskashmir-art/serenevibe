@@ -2162,6 +2162,8 @@ class SignatureExperiences(Flowable):
             if key in SIGNATURE_EXPERIENCES and key not in seen:
                 seen.add(key)
                 title, desc, tag, icon = SIGNATURE_EXPERIENCES[key]
+                if key == "srinagar" and "no_shikara" in ex:
+                    tag = "Optional, pay locally"
                 included = False
                 if key == "gulmarg" and ({"gondola_p1", "gondola_p2"} & ex):
                     both = {"gondola_p1", "gondola_p2"} <= ex
@@ -5261,7 +5263,10 @@ def _extras_list(itinerary_data):
         adults = 2
     couple_on = bool(itinerary_data.get("couple")) and adults == 2
     keep = set(EXTRA_KEYS) - ({k for k, _ in COUPLE_EXTRAS} if not couple_on else set())
-    return [k for k in ex if k in keep]
+    out = [k for k in ex if k in keep]
+    if "no_shikara" in (itinerary_data.get("included_extras") or []):
+        out.append("no_shikara")
+    return out
 
 
 class BackdropGroup(Flowable):
@@ -6958,8 +6963,8 @@ def _generate_pdf_impl(itinerary_data: dict) -> str:
          else (clean(str(vehicle_type)), "private, pickup to drop")),
         (f"{_nights} nights stay", "hotels as listed"),
         (_meal_name, "as per your meal plan"),
-        ("Shikara ride", "1 hour, on us"),
-        ("All taxes", "toll, fuel, parking"),
+        *([] if "no_shikara" in _extras else [("Shikara ride", "1 hour, on us")]),
+        ("All taxes", "toll, fuel, parking", "tax"),
     ]
     _union_on, _ = union_cab_split(itinerary_data, _extras)
     if _union_on:
@@ -7378,6 +7383,8 @@ def _generate_pdf_impl(itinerary_data: dict) -> str:
         "Toll taxes, fuel charges, parking fees and driver's allowance",
     ]
     _extras = _extras_list(itinerary_data)
+    if "no_shikara" in _extras:
+        inc_items.remove("01 Hour complimentary Shikara ride")
     _union_on, _union_off = union_cab_split(itinerary_data, _extras)
     if _union_on:
         inc_items.append("Union cabs for " + _join_places(_union_on))
@@ -7407,6 +7414,8 @@ def _generate_pdf_impl(itinerary_data: dict) -> str:
         _act,
         "All personal expenses such as tips, laundry, telephone bills, beverages and camera fees",
     ]
+    if "no_shikara" in _extras:
+        exc_items.append("Shikara ride on Dal Lake")
     if _union_off:
         exc_items.append("Union cabs for " + _join_places(_union_off) + " if required")
     exc_items.append(("Snow chain vehicle other than " + _join_places(_chain_on) + " if required") if _chain_on
